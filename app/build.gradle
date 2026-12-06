@@ -1,0 +1,305 @@
+plugins {
+    alias libs.plugins.android.application
+}
+
+def localProps = new Properties()
+def localPropsFile = rootProject.file('local.properties')
+if (localPropsFile.exists()) {
+    localPropsFile.withInputStream {
+        localProps.load(it)
+    }
+}
+def hasReleaseSigning = localProps['storeFile'] && localProps['keyAlias'] && localProps['storePassword']
+def releaseKeyPassword = localProps['keyPassword'] ?: localProps['storePassword']
+def fastRelease = (project.findProperty('fastRelease') ?: 'false').toString().toBoolean()
+// 全功能版开关（-PfullEdition=true）：与 chaquo 模块共用同一个属性。
+// 只在全功能版里打包 BasicPitch TFLite 音高生成器 + 模型；精简版保持原样。
+def fullEdition = (project.findProperty('fullEdition') ?: 'false').toString().toBoolean()
+def buildTimestamp = new Date().format('yyyyMMddHHmm', TimeZone.getTimeZone('Asia/Shanghai'))
+def buildTime = fastRelease ? "fast-${buildTimestamp}" : buildTimestamp
+def releaseTag = (System.getenv('WEBHTV_RELEASE_TAG') ?: '').replace('\\', '\\\\').replace('"', '\\"')
+def apkSuffix = (System.getenv('WEBHTV_APK_SUFFIX') ?: '').replaceAll('[^A-Za-z0-9._-]', '')
+def gitRevision = 'unavailable'
+def gitState = 'unavailable'
+def mpvSourceLock = new groovy.json.JsonSlurper().parse(rootProject.file('third_party/mpv-native-lock.json'))
+def mpvSourceRevisions = ['mpv', 'ffmpeg', 'libplacebo'].collect { name -> "${name}=${mpvSourceLock.sources[name].commit}" }.join(' ') + " framework=${mpvSourceLock.builder.commit}"
+try {
+    def revision = providers.exec { workingDir rootDir; commandLine 'git', 'rev-parse', 'HEAD' }.standardOutput.asText.get().trim()
+    if (revision ==~ /[0-9a-f]{40}/) {
+        gitRevision = revision
+        gitState = providers.exec { workingDir rootDir; commandLine 'git', 'status', '--porcelain', '--untracked-files=no' }.standardOutput.asText.get().trim().isEmpty() ? 'clean' : 'dirty'
+    }
+} catch (Exception ignored) { /* Source archives may not contain Git metadata. */ }
+
+android {
+    namespace = 'com.fongmi.android.tv'
+
+    compileSdk libs.versions.compileSdk.get().toInteger()
+    ndkVersion "29.0.14206865"
+
+    defaultConfig {
+        applicationId "com.hjdhnx.android.easytv"
+        minSdk libs.versions.minSdk.get().toInteger()
+        targetSdk libs.versions.targetSdk.get().toInteger()
+        // 1.0.2 = TN13-5（CPython/QuickJS 完全按需启动）+ 文档/门禁治理批次。
+        // versionCode 必须严格递增：v1.0.0 用的是 1、v1.0.1 用的是 2，保持旧值会让系统把
+        // 新包视作同一版本，部分 ROM 直接拒绝覆盖安装（INSTALL_FAILED_VERSION_DOWNGRADE
+        // 的同类表现）。
+        versionCode 3
+        versionName "1.0.2"
+        // PLUGIN-06/FIX: locale filtering removed. AGP 9's resourceConfigurations
+        // with "zh" did not match values-zh-rCN/values-zh-rTW and stripped all
+        // localized strings, leaving the UI English. See LANG-02.
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField "String", "BUILD_TIME", "\"${buildTime}\""
+        buildConfigField "String", "BUILD_TAG", "\"${releaseTag}\""
+        buildConfigField "String", "GIT_REVISION", "\"${gitRevision}\""
+        buildConfigField "String", "GIT_STATE", "\"${gitState}\""
+        buildConfigField "String", "MPV_NATIVE_SOURCES", "\"${mpvSourceRevisions}\""
+        buildConfigField "String", "MEDIA3_VERSION", "\"${libs.versions.media3.get()}\""
+        // lite 与 full 是两个独立安装包，更新清单必须分开取：否则装了 full 的用户
+        // 会被指向 lite 包「升级」，装完 Python 站源直接消失。Updater 用这个字段
+        // 决定请求 <mode>-<abi>-full.json 还是 <mode>-<abi>.json。
+        buildConfigField "boolean", "FULL_EDITION", "${fullEdition}"
+        javaCompileOptions {
+            annotationProcessorOptions {
+                arguments = ["room.schemaLocation": "$projectDir/schemas".toString(), "eventBusIndex": "com.fongmi.android.tv.event.EventIndex"]
+            }
+        }
+        externalNativeBuild {
+            cmake {
+                arguments "-DANDROID_PLATFORM=android-26"
+                cppFlags "-std=c++20", "-Wall", "-Wextra", "-Werror=return-type"
+            }
+        }
+    }
+
+    // 4.6-c6：mode 维度已删除。TV / 手机在运行期由 DeviceModePolicy 判定
+    // （FEATURE_LEANBACK + UI_MODE_TYPE_TELEVISION，见 ADR-0003），
+    // 两套界面实现按 XxxTv / XxxPhone 共存于 main，Manifest 已合并为单一清单，
+    // 差异资源用 -television 限定符区分。只剩 abi 维度。
+    flavorDimensions = ["abi"]
+
+    productFlavors {
+        arm64_v8a {
+            dimension "abi"
+            ndk { abiFilters "arm64-v8a" }
+        }
+        armeabi_v7a {
+            dimension "abi"
+            ndk { abiFilters "armeabi-v7a" }
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
+        viewBinding = true
+    }
+
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            // 6,624 个用例（其中大量 Robolectric）跑在同一个 fork 里。未设置时 Gradle 用
+            // 默认堆，实测偶发在 5,000+ 用例处让 worker 直接消失——没有 OOM 栈，只是
+            // 后续 1,500 个用例不再执行、test-gate 报 "passed < floor"。
+            // 2g 与 org.gradle.jvmargs 的 4g 分离：测试 JVM 是独立进程，
+            // 与 Gradle daemon 各占一份，不能共用同一个上限。
+            maxHeapSize = '2g'
+            // 每 500 个类重启一次 worker，把 Robolectric 的静态状态与泄漏挡在单个 fork 内。
+            // 不设 forkEvery 时所有类共用一个 JVM，某一类的资源泄漏会累积到最后崩掉。
+            forkEvery = 500
+            // Transition switch for the source-text assertion classes (plan §2.9 / §5 1.4).
+            // JUnit4 @Category is used on purpose: useJUnitPlatform{} would drop the JUnit4
+            // features the rest of the suite relies on.
+            if (project.hasProperty('excludeSourceTextTests')) {
+                useJUnit {
+                    excludeCategories 'com.fongmi.android.tv.testing.SourceTextAssertion'
+                }
+            }
+        }
+    }
+
+    // PLUGIN-05: heavy native cores shipped as external packages, not in the APK.
+    packagingOptions {
+        jniLibs {
+            // PLUGIN-06: store native libs Deflate-compressed in the APK (dsplayer
+            // measured ~57%). System extracts on install; absolute-path System.load
+            // of external cores still works. Trades install time for APK size.
+            useLegacyPackaging = true
+            excludes += ["**/libexo_dovi_renderer.so", "**/libexo_ass.so",
+                         "**/libavcodec.so", "**/libavutil.so", "**/libswresample.so",
+                         "**/libswscale.so", "**/libmedia3ext.so",
+                         "**/libxl_thunder_sdk.so", "**/libxl_stat.so", "**/libjpa.so"]
+        }
+    }
+
+    // ASS rendering is part of normal builds; package the matching prebuilt ABI.
+    sourceSets.main.jniLibs.srcDir(rootProject.file('third_party/exo-ass-native/prebuilt'))
+    sourceSets.androidTest.assets.srcDir(files("$projectDir/schemas").files)
+    // 全功能版：追加 BasicPitch TFLite 生成器（src/full/java）与模型（src/full/assets）。
+    // 精简版不追加，KaraokeTrackRepository 走纯 Java 降级实现。
+    if (fullEdition) {
+        sourceSets.main.java.srcDir('src/full/java')
+        sourceSets.main.assets.srcDir('src/full/assets')
+    }
+
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile file(localProps['storeFile'])
+                keyAlias localProps['keyAlias']
+                keyPassword releaseKeyPassword
+                storePassword localProps['storePassword']
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled = !fastRelease
+            shrinkResources = !fastRelease
+            signingConfig = hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro', 'proguard-rules-media.pro'
+        }
+    }
+
+    configurations.configureEach {
+        exclude group: 'stax', module: 'stax-api'
+        exclude group: 'xpp3', module: 'xpp3'
+        exclude group: 'com.android.support'
+        resolutionStrategy {
+            force libs.okhttp
+            eachDependency { details ->
+                if (details.requested.group == 'androidx.media3') {
+                    details.useVersion(libs.versions.media3.get())
+                    details.because('Use bundled Media3 build with MediaTitle and danmaku APIs')
+                }
+            }
+        }
+    }
+
+    lint {
+        disable 'UnsafeOptInUsageError'
+        disable 'ExpiredTargetSdkVersion'
+        checkReleaseBuilds = !fastRelease
+    }
+
+    compileOptions {
+        coreLibraryDesugaringEnabled = true
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+
+    // PLUGIN-07: the DV5 renderer is shipped as an external core (see PLUGIN-05).
+    // Its static dependencies are no longer checked into git; only configure the
+    // native build when they are present locally, so a fresh clone still builds.
+    if (file("${rootDir}/third_party/exo-dv5-native/prebuilt/arm64-v8a/libdovi.a").exists()
+            || file("${rootDir}/third_party/exo-dv5-native/prebuilt/armeabi-v7a/libdovi.a").exists()) {
+        externalNativeBuild {
+            cmake {
+                path file("src/main/cpp/CMakeLists.txt")
+                version "3.22.1"
+            }
+        }
+    }
+}
+
+androidComponents {
+    onVariants(selector().withBuildType('release')) { variant ->
+        def flavors = variant.productFlavors.collectEntries { [(it.first): it.second] }
+        // mode 维度已在单包化中删除（ADR-0020），这里不能再回退成字面量 'mode'——
+        // 那会让每个 release 包都叫 mode-<abi>.apk，和 flavor 时代的 mobile-/leanback- 一样误导人。
+        def abi = flavors['abi'] ?: 'abi'
+        variant.outputs.each { output ->
+            output.outputFileName.set("${abi}${apkSuffix}.apk")
+        }
+    }
+}
+
+dependencies {
+    implementation fileTree(dir: "libs", include: ["*.aar", "*.jar"])
+    implementation project(':catvod')
+    implementation project(':chaquo')
+    implementation project(':core')
+    implementation project(':device')
+    implementation project(':exception')
+    implementation project(':impl')
+    implementation project(':nodejs')
+    implementation project(':quickjs')
+    implementation project(':update')
+    implementation project(':gitcloud')
+    implementation project(':tts')
+    implementation project(':cache')
+    // quickjs 模块用 implementation 引入 wrapper，不会向 app 传递；
+    // QuickJsPluginRuntime 需要直接用 QuickJSContext/JSFunction，故此处显式声明。
+    // 未改成 api：那会扩大 quickjs 模块的公开面，影响所有未来的消费者。
+    implementation libs.quickjs.android
+    implementation libs.quickjs.java
+    implementation libs.appcompat
+    implementation libs.lifecycle.service
+    implementation libs.media
+    implementation libs.bundles.media3
+    implementation libs.exoplayer.hdr.utils
+    implementation libs.nextlib.media3ext
+    implementation libs.palette
+    implementation libs.recyclerview
+    implementation libs.room.runtime
+    implementation libs.work.runtime
+    implementation libs.splashscreen
+    implementation libs.swiperefreshlayout
+    implementation libs.viewpager2
+    implementation libs.webkit
+    implementation libs.android.gif.drawable
+    implementation libs.bundles.glide
+    implementation libs.bundles.jupnp
+    implementation libs.commons.compress
+    implementation libs.customactivityoncrash
+    implementation libs.eventbus
+    implementation libs.flexbox
+    implementation libs.tukaani.xz
+    implementation libs.jgit
+    implementation libs.lottie
+    implementation libs.material
+    implementation libs.materialdesigncolors
+    implementation libs.nanohttpd
+    implementation libs.newpipeextractor
+    implementation libs.permissionx
+    implementation libs.simple.xml
+    implementation libs.textdrawable
+    // PLUGIN-05: tensorflow-lite 曾随 BasicPitch 一并移除以缩小 APK。
+    // 全功能版（-PfullEdition=true）恢复它，配合 src/full 下的生成器；精简版不含。
+    if (fullEdition) {
+        implementation libs.tensorflow.lite
+    }
+    implementation libs.zxing.core
+    // 单包化前置（2.5-pre / ADR-0002）：把 main 侧最终要直接引用的依赖并入主配置，
+    // 使 app/src/main 可以编译 androidx.leanback 控件；biometric 原仅 mobile 声明，
+    // 并入主配置后两侧一致且无行为影响。zxing-android-embedded 原先在 leanback 与
+    // mobile 各声明一次，此处去重为单条。
+    //
+    // androidautosize 已于 4.6-c2 并入 implementation：三步前置已完成——
+    //   ① main 清单 tools:node="remove" 摘掉 me.jessyan.autosize.InitProvider；
+    //   ② design_width_in_dp / design_height_in_dp 已从 leanback 清单迁到 main 清单；
+    //   ③ App.onCreate 仅在 DeviceModePolicy.current().isTv() 为真时调 AutoSize.checkAndInit()。
+    // 缺任一步都会在运行期出错而非构建期：①漏了手机会被全局缩放，②漏了 AutoSizeCompat
+    // 抛 IllegalArgumentException。验收证据见 docs/tasks/T6-4.6-c2-autosize.md。
+    implementation libs.leanback
+    implementation libs.biometric
+    implementation libs.zxing.android.embedded
+    implementation libs.androidautosize
+    testImplementation libs.junit
+    testImplementation libs.work.testing
+    annotationProcessor libs.room.compiler
+    annotationProcessor libs.eventbus.annotation.processor
+    annotationProcessor libs.glide.compiler
+    coreLibraryDesugaring libs.desugar
+    testImplementation 'org.robolectric:robolectric:4.16'
+    androidTestImplementation libs.junit
+    androidTestImplementation libs.room.testing
+    androidTestImplementation libs.work.testing
+    testImplementation libs.okhttp.mockwebserver
+    androidTestImplementation libs.androidx.test.runner
+    androidTestImplementation libs.androidx.test.rules
+    androidTestImplementation libs.androidx.test.core
+    androidTestImplementation libs.androidx.test.ext.junit
+}
